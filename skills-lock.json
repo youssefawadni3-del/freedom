@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "skills": {
+    "react-native-best-practices": {
+      "source": "software-mansion-labs/skills",
+      "sourceType": "github",
+      "skillPath": "skills/react-native-best-practices/SKILL.md",
+      "computedHash": "9fdae18e45979232af5f48b4d38312a5d76fcf8272f3693c5072dadb61107693"
+    },
+    "react-native-ease-refactor": {
+      "source": "appandflow/react-native-ease",
+      "sourceType": "github",
+      "skillPath": "skills/react-native-ease-refactor/SKILL.md",
+      "computedHash": "0562d92e97671fb274a85a36dd148be49faf2bedaa5064e98a508bb7ba6ec063"
+    }
+  }
+}

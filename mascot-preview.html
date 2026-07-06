@@ -1,0 +1,1231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mascot Pose Preview</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Arial, sans-serif;
+        background: #f6f8fb;
+        color: #193345;
+      }
+      body { margin: 0; padding: 24px; }
+      main { display: grid; gap: 20px; max-width: 980px; margin: 0 auto; }
+      .mascotHost svg { width: 100%; height: auto; display: block; overflow: visible; }
+      .motion {
+        position: relative;
+        overflow: hidden;
+        min-height: 440px;
+        border: 1px solid #d6e0e8;
+        border-radius: 8px;
+        background: #ffffff;
+      }
+      .motion .mascotHost { position: absolute; bottom: 14px; left: 0; width: 150px; z-index: 2; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section class="motion" aria-label="Rough travel preview">
+        <div class="mascotHost" id="mascotAnim"></div>
+      </section>
+    </main>
+
+    <script>
+      /**
+       * ======================================================================
+       * MASCOT POSE / ANIMATION PREVIEW  — how this file works
+       * ======================================================================
+       * 1. `mascotMarkup()` builds ONE static SVG string for the mascot, with
+       *    every animatable piece tagged `data-part="..."` (body, legs, arms,
+       *    smile, jaw, pupils, pencil...). This runs once, in `mountMascot()`.
+       *
+       * 2. `applyPose(parts, pose)` is the only thing that touches the DOM
+       *    after that. It takes a small plain-object "pose" — the character's
+       *    entire visual state at one instant — and writes it onto the
+       *    `data-part` elements as `d`/`transform`/`opacity` attributes. It
+       *    has no concept of time; give it the same pose twice and you get
+       *    the same picture. Full field list is on `POSE_DEFAULTS` below —
+       *    that object IS the pose schema.
+       *
+       * 3. The timeline is a list of PHASES (section 9). Each phase is a
+       *    pure "render" function — `(u, localT) -> partial pose` — where
+       *    `u` is 0..1 progress through JUST that phase and `localT` is how
+       *    many ms have elapsed in JUST that phase. `frame(ts)` figures out
+       *    which phase "now" falls into, computes u/localT for it, calls its
+       *    render fn, fills in any fields it didn't set from POSE_DEFAULTS,
+       *    and hands the result to applyPose(). Phases don't know about each
+       *    other, don't share mutable state, and don't know their own
+       *    absolute position in the loop — see the "HOW TO MODIFY THIS
+       *    TIMELINE" comment above the PHASES array for the practical
+       *    implications of that (retiming, editing, adding phases).
+       *
+       * Timeline (one loop, in order):
+       *   RIDE IN  ->  COIL & LAUNCH (ONE continuous phase — see the note
+       *   above renderCoilAndLaunch for why this used to be two separate
+       *   phases, PAUSE and JUMP OFF, and why that read as the scene
+       *   freezing. The mascot studies the landing spot below: its crouch
+       *   quietly deepens, its gaze quietly lowers, AND its position quietly
+       *   sinks a touch, all the entire time — never plateauing into a held
+       *   pose — and that same continuous sink rolls straight into the
+       *   crouch->trail->launch push's own descent with matched position and
+       *   velocity, so there's no seam to speak of and never a frame where
+       *   the body is truly motionless. The pencil is left hovering exactly
+       *   where it was ridden in on — see the note above renderCoilAndLaunch
+       *   for why it no longer travels down/across (or even sinks) with the
+       *   body — and only starts fading once the push is underway, so the
+       *   fade reads as "left behind", not a timer) -> LAND (impact squash) -> IDLE ->
+       *   WAVE -> IDLE -> JUMP TO CORNER, which is itself ONE natural jump
+       *   in three stages (see the comment above renderJumpToCorner for the
+       *   full breakdown): a brief grounded coil (plain knee bend, legs
+       *   stay full length — no tucking yet, that would read as the legs
+       *   retracting before the jump even starts; the mascot also glances
+       *   up toward where it's headed, so the jump reads as intentional
+       *   rather than sudden) -> a single continuous push-and-flight arc,
+       *   with no hand-off partway through (so there's no "small hop, then
+       *   the big jump" and no "hop up, then glide over" either) — x and y
+       *   both move from the very first frame of the jump, just on
+       *   different-shaped curves, so the path genuinely curves toward the
+       *   corner instead of being two moves stitched together or a flat
+       *   diagonal glide; the lean tracks that same horizontal curve, so it
+       *   rises as the sideways carry builds and eases back to level as the
+       *   mascot arrives upright, and the arm/leg shrink runs on its own
+       *   later timing so the limbs don't look like they're retracting
+       *   before the jump's even airborne -> a held, level moment at the
+       *   corner, then fade for the loop seam.
+       *
+       * ----------------------------------------------------------------------
+       * CHANGELOG (earlier pass — PAUSE and JUMP OFF were later merged into
+       * renderCoilAndLaunch; see "CHANGELOG (latest pass)" below. Left here
+       * because the reasoning about popping/windowing still applies to any
+       * future phase that holds a pose.)
+       * ----------------------------------------------------------------------
+       * - PAUSE: the pencil's hover and the body's micro-drift now fade in
+       *   and back out to exactly zero across the phase (see `hoverEnvelope`
+       *   in renderPause) instead of being cut off mid-swing. The old
+       *   version evaluated `sin(localT / period)` with no windowing, so at
+       *   the instant this phase started AND at the instant it handed off to
+       *   JUMP OFF, the prop/body could be sitting at a nonzero, arbitrary
+       *   point in that cycle — which shows up on screen as a little pop or
+       *   "shiver" right at the seam. Windowing the same motion with an
+       *   envelope that is 0 (and has zero *velocity*, not just zero value)
+       *   at both u=0 and u=1 keeps the drift feeling alive without ever
+       *   snapping.
+       * - JUMP TO CORNER (coil stage): the pre-jump upward glance is more
+       *   pronounced (gazeY pushed further negative) so the "I'm about to
+       *   go THAT way" read lands clearly before the legs push, rather than
+       *   being a subtle detail easy to miss.
+       * - JUMP TO CORNER (flight stage): the vertical rise now eases with a
+       *   slightly snappier curve (easeOutQuart instead of easeOutCubic), so
+       *   more of the height is covered before the horizontal glide to the
+       *   corner takes over. Reads as "hop up, THEN glide over" rather than
+       *   a single diagonal drift.
+       * ----------------------------------------------------------------------
+       *
+       * ----------------------------------------------------------------------
+       * CHANGELOG (latest pass)
+       * ----------------------------------------------------------------------
+       * - PAUSE + JUMP OFF were merged into ONE phase, renderCoilAndLaunch.
+       *   The previous fix (hoverEnvelope) made the pencil's hover start and
+       *   end at zero, which killed the POP at the seams — but it couldn't
+       *   fix the underlying issue: the body was still visibly on hold for
+       *   ~650ms, which reads as the scene freezing no matter how clean the
+       *   prop's motion is. Removing the hold entirely (the crouch now
+       *   deepens continuously and rolls straight into the launch) fixes
+       *   the freeze at its source rather than patching around it.
+       * - As a direct consequence, the pencil no longer has ANY independent
+       *   hover/bob motion while grounded — it was that decaying
+       *   `sin(localT / 260)` wobble (originally meant to look like "still
+       *   pressing against the pencil for a beat") that read as the prop
+       *   randomly bouncing up and down. With nothing being "held" anymore,
+       *   there's nothing for the pencil to restlessly react to, so it now
+       *   just rides along steady until it fades — simpler code and a
+       *   calmer prop.
+       * - JUMP TO CORNER (coil stage): the pre-jump glance is now straight
+       *   UP (gazeX forced to 0) instead of up-and-left, since the jump's
+       *   own first move is a vertical launch — the sideways correction
+       *   only happens later, mid-air, so the eyes shouldn't telegraph it
+       *   early. The upward magnitude is also pushed further (gazeY to
+       *   -1.1, right at the edge of what the eye-white clip shape allows
+       *   without the pupil visibly clipping) so the look-up reads clearly
+       *   instead of as a subtle detail.
+       * - COIL & LAUNCH (launch stage): the pencil used to be a plain child
+       *   of the mascot's own host div, so as the host's x/y translated the
+       *   body from the ride-stop down to the landing spot, the pencil rode
+       *   along rigidly attached to it — same speed, same direction, the
+       *   whole way. Fading its opacity didn't fix that: a fading object
+       *   that's still sliding in lockstep with the body still reads as
+       *   "attached", not "left behind". The fix uses the pencilFloat/
+       *   pencilFloatX pose fields (see section 6) as a per-frame
+       *   counter-translate: each frame, they're set to exactly cancel out
+       *   however far the host has moved since the jump began, so the
+       *   pencil's SCREEN position stays pinned at the spot it was ridden
+       *   in on (mid-air, at ride height) while the body flies down and
+       *   across to land. It now genuinely stays put and fades in place,
+       *   which reads as "jumped off it" instead of "pencil fell with him".
+       * ----------------------------------------------------------------------
+       *
+       * ----------------------------------------------------------------------
+       * CHANGELOG (this pass)
+       * ----------------------------------------------------------------------
+       * - JUMP TO CORNER (coil stage): the pre-jump glance is up-and-LEFT
+       *   again (gazeX eases to -0.85 alongside gazeY's -1.1), reversing
+       *   the "straight up" change from the previous pass — the corner
+       *   it's jumping to IS up and to the left, so the glance now
+       *   telegraphs that directly. The flight stage's liftoff release
+       *   now eases gazeX back to 0 on the same schedule as gazeY.
+       * - JUMP TO CORNER (flight stage / settle / fade): limbScale and
+       *   legFold now bottom out at 0 and 1 (previously 0.15 and 0.9), so
+       *   the arms and legs are fully scaled away by the time the mascot
+       *   holds at the corner — nothing lingers at a small-but-visible
+       *   size. applyPose()'s legFold->scale mapping was changed to match
+       *   (both axes converge to 0 at legFold=1; X still lags Y via an
+       *   exponent so the "knees draw up first" read survives the change).
+       * - Added BLINKING (see the driver-loop section near PHASES/frame()):
+       *   a random eyes-open interval followed by a quick close/open,
+       *   computed once per frame independently of the phase timeline and
+       *   merged onto whatever pose the active phase produced. Loosely
+       *   inspired by the RN/Skia Eyes component's `blinkProgress` scalar
+       *   driving an eyelid rect's height.
+       * ----------------------------------------------------------------------
+       *
+       * ----------------------------------------------------------------------
+       * PORTING NOTES — for the eventual React Native (Reanimated + Skia) pass
+       * ----------------------------------------------------------------------
+       * The split in this file is already close to the shape a native port
+       * wants, so keep the same seams when translating it:
+       *
+       * - POSE_DEFAULTS / withDefaults() is a plain data schema — carries
+       *   over verbatim as the shape of a Reanimated `useSharedValue`/
+       *   `useDerivedValue` object (one shared value per field, or one
+       *   object-valued derived value — either works with Skia's `useValue`
+       *   style hooks).
+       * - Every `render*(u, localT)` function is a pure function with no DOM
+       *   access at all — these can be copied into the native project
+       *   completely unchanged (maybe as a shared .ts file imported by both
+       *   the web preview and the app) and re-driven by Reanimated's
+       *   `useFrameCallback` instead of `requestAnimationFrame`.
+       * - `applyPose()` is the ONLY function that touches concrete
+       *   drawing/DOM APIs. In Skia terms it becomes a `useDerivedValue` (or
+       *   a set of them) that read the pose and write `SkPath`/transform
+       *   props onto `<Path>`, `<Group transform={...}>`, etc. The body's
+       *   precomputed `STATIC_BODY_D` string maps directly to a
+       *   `Skia.Path.MakeFromSVGString(...)` built once, same as here.
+       * - The leg chain math (`legJoints`, `legOffsetsX/Y`) and the bezier
+       *   helper (`bezier2`) are pure numeric functions — copy as-is, no
+       *   SVG-specific assumptions baked in.
+       * - `groundLock()`/`ANKLE_Y_REST` and the corner-geometry helpers
+       *   (`cornerX/Y`, `rideStopX`, `landX`) depend on container size the
+       *   same way on native (from `onLayout`/`useWindowDimensions` instead
+       *   of `clientWidth/clientHeight`) — same formulas, different size
+       *   source.
+       * - The one thing that does NOT port 1:1: SVG `clip-path` (used for
+       *   the eye-whites and mouth clipping). Skia has its own clipping
+       *   (`ClipPath`/`ClipRect` on a `<Group>`), so `mascotMarkup()`'s
+       *   structure is the reference for grouping/order, not its literal
+       *   markup.
+       * ======================================================================
+       */
+      (function () {
+        // ===================================================================
+        // 1. MATH / EASING HELPERS
+        // ===================================================================
+        const lerp = (a, b, t) => a + (b - a) * t;
+        const clamp01 = (t) => Math.max(0, Math.min(1, t));
+        const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+        const easeInCubic = (t) => t * t * t;
+        // Slightly snappier "fast start, gentle finish" curve than
+        // easeOutCubic — used where a motion needs to read as a touch more
+        // urgent without losing the soft landing (see the JUMP stage of
+        // renderJumpToCorner's vertical rise).
+        const easeOutQuart = (t) => 1 - Math.pow(1 - t, 4);
+        const easeInOutQuad = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+        const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+        const easeOutSine = (t) => Math.sin((t * Math.PI) / 2);
+        const easeInSine = (t) => 1 - Math.cos((t * Math.PI) / 2);
+        // Quadratic bezier through (p0 at t=0, p1 as the "through" point,
+        // p2 at t=1). Used instead of two lerps stitched at a midpoint: a
+        // bezier's derivative is continuous across the whole 0..1 range, so
+        // a "crouch -> trail -> launch" motion reads as one push instead of
+        // two motions that happen to meet.
+        const bezier2 = (p0, p1, p2, t) => {
+          const mt = 1 - t;
+          return mt * mt * p0 + 2 * mt * t * p1 + t * t * p2;
+        };
+
+        // ===================================================================
+        // 2. BODY SILHOUETTE
+        // The body is one closed cubic-bezier blob built from 22 control
+        // points. `deformPoint`/`buildBodyPoints` support squashing it
+        // (head bulge fading into a waist bulge) via a `-1..1` strength `s`,
+        // but MAX_V/H_FACTOR are currently 0 — i.e. the body is locked rigid
+        // and only the legs move. The deform machinery is kept in place (not
+        // deleted) so a future pose can re-enable body squash just by
+        // changing those two numbers.
+        // ===================================================================
+        const BASE_POINTS = [
+          [108.43, 44.35],
+          [148.9, 20.75], [186.0, 51.1], [164.08, 78.08],
+          [186.0, 94.94], [186.0, 126.98], [160.71, 138.78],
+          [170.82, 164.08], [138.78, 186.0], [110.12, 164.08],
+          [105.06, 186.0], [66.27, 182.65], [56.16, 157.33],
+          [35.92, 174.2], [10.63, 135.41], [34.24, 108.43],
+          [10.63, 83.14], [20.75, 39.29], [44.35, 57.84],
+          [51.1, 20.75], [83.14, 14.0], [108.43, 42.67],
+        ];
+        const TOP_Y = 14, BOTTOM_Y = 186, PIVOT_X = 98.3;
+        const HEAD_ZONE_END = 0.75, TRANSITION_END = 0.93;
+        const WAIST_LO = 0.68, WAIST_HI = 0.97;
+        const MAX_V = 0, H_FACTOR = 0; // body stays rigid; legs carry the mechanism
+
+        function headProfile(yNorm) {
+          if (yNorm <= HEAD_ZONE_END) return 1;
+          if (yNorm >= TRANSITION_END) return 0;
+          const u = (yNorm - HEAD_ZONE_END) / (TRANSITION_END - HEAD_ZONE_END);
+          return 1 - u * u * (3 - 2 * u);
+        }
+        function waistBump(yNorm) {
+          if (yNorm <= WAIST_LO || yNorm >= WAIST_HI) return 0;
+          const u = (yNorm - WAIST_LO) / (WAIST_HI - WAIST_LO);
+          return Math.sin(Math.PI * u);
+        }
+        function deformPoint(x, y, s) {
+          const yNorm = (y - TOP_Y) / (BOTTOM_Y - TOP_Y);
+          const hp = headProfile(yNorm);
+          const wb = waistBump(yNorm);
+          return [PIVOT_X + (x - PIVOT_X) * (1 + s * H_FACTOR * wb), y + s * MAX_V * hp];
+        }
+        function buildBodyPoints(s) {
+          return BASE_POINTS.map(([x, y]) => deformPoint(x, y, s));
+        }
+        function pathFromPoints(pts) {
+          const f = (n) => n.toFixed(2);
+          const p = pts.map(([x, y]) => `${f(x)},${f(y)}`);
+          return (
+            `M${p[0]} C${p[1]} ${p[2]} ${p[3]} C${p[4]} ${p[5]} ${p[6]} ` +
+            `C${p[7]} ${p[8]} ${p[9]} C${p[10]} ${p[11]} ${p[12]} ` +
+            `C${p[13]} ${p[14]} ${p[15]} C${p[16]} ${p[17]} ${p[18]} ` +
+            `C${p[19]} ${p[20]} ${p[21]} Z`
+          );
+        }
+
+        // MAX_V/H_FACTOR are both 0 above, so buildBodyPoints(s) returns the
+        // exact same 22 points no matter what `s` is. Precompute that path
+        // once instead of re-walking all 22 points every animation frame.
+        // Stays correct automatically if MAX_V/H_FACTOR are ever un-zeroed —
+        // it just falls back to the per-frame computation in applyPose().
+        const BODY_IS_RIGID = MAX_V === 0 && H_FACTOR === 0;
+        const STATIC_BODY_D = BODY_IS_RIGID ? pathFromPoints(buildBodyPoints(0)) : null;
+
+        // ===================================================================
+        // 3. LEGS — hip/knee/ankle chain
+        // Each leg is a straight 2-bone chain (hip -> knee -> ankle) whose
+        // knee/ankle offsets are driven entirely by `s`:
+        //   s >= 0  → crouch/push-off: knees bend more, ankles pull in.
+        //   s <  0  → legs trail out behind (airborne / mid-jump look).
+        // `groundLock()` compensates the host div's Y position so the feet
+        // appear to stay planted on the ground even while the knee/ankle
+        // offsets (and therefore leg length) change with `s`.
+        //
+        // Separately, `legFold` (applied in applyPose, not here) tucks the
+        // whole computed chain up toward the hips via a post-transform. It
+        // never touches these offset numbers — it's a distinct mechanism
+        // layered on top so the two never fight each other, and a phase can
+        // drive a real bend (`s`) and a tuck (`legFold`) on independent
+        // schedules.
+        // ===================================================================
+        const HIP_Y = 148, LEFT_HIP_X = 72, RIGHT_HIP_X = 124; // hips nudged closer together per feedback
+
+        function legOffsetsY(s) {
+          if (s >= 0) {
+            const cs = clamp01(s);
+            return { kneeOffY: lerp(32, 16, cs), ankleOffY: lerp(32, 24, cs) };
+          }
+          const st = clamp01(-s);
+          return { kneeOffY: lerp(32, 42, st), ankleOffY: lerp(32, 44, st) };
+        }
+        function legOffsetsX(s) {
+          if (s >= 0) {
+            const cs = clamp01(s);
+            return { kneeOffX: lerp(6, 26, cs), ankleOffX: lerp(-2, -14, cs) };
+          }
+          const st = clamp01(-s);
+          return { kneeOffX: lerp(6, 3, st), ankleOffX: lerp(-2, -6, st) };
+        }
+        function legJoints(hipX, outwardSign, offY, offX) {
+          const kneeX = hipX + outwardSign * offX.kneeOffX, kneeY = HIP_Y + offY.kneeOffY;
+          const ankleX = kneeX + outwardSign * offX.ankleOffX, ankleY = kneeY + offY.ankleOffY;
+          return { hipX, hipY: HIP_Y, kneeX, kneeY, ankleX, ankleY };
+        }
+        function ankleYOffset(s) {
+          const { kneeOffY, ankleOffY } = legOffsetsY(s);
+          return kneeOffY + ankleOffY;
+        }
+        const ANKLE_Y_REST = ankleYOffset(0);
+        function groundLock(s) {
+          return s >= 0 ? ANKLE_Y_REST - ankleYOffset(s) : 0;
+        }
+
+        // ===================================================================
+        // 4. FACE — MOUTH
+        // A static smile stroke fades out as a separate "jaw" group scales
+        // open from the lip line — same idea as a matrix-scale + local-clip
+        // Skia mouth, just expressed as an SVG transform.
+        // ===================================================================
+        const MOUTH_CX = 102.53, MOUTH_CY = 132.5, MOUTH_HALF_W = 18.5, SMILE_CURVE = 9;
+        const SMILE_FADE_END = 0.35;
+        function buildSmilePath() {
+          return `M${MOUTH_CX - MOUTH_HALF_W},${MOUTH_CY} C${MOUTH_CX - MOUTH_HALF_W / 2},${MOUTH_CY + SMILE_CURVE} ${MOUTH_CX + MOUTH_HALF_W / 2},${MOUTH_CY + SMILE_CURVE} ${MOUTH_CX + MOUTH_HALF_W},${MOUTH_CY}`;
+        }
+
+        // ===================================================================
+        // 5. FACE — EYES / GAZE
+        // The pupils (dark ellipse + white highlight, per eye) live inside
+        // the same clip-path as the eye whites, so nudging them with a plain
+        // translate reads as "looking somewhere" without ever spilling
+        // outside the eye shape. Gaze is 2D: `gazeY` (positive = down,
+        // negative = up) reuses the old vertical range; `gazeX` (positive =
+        // toward the character's right, negative = left) is a smaller
+        // amplitude because the pupil ellipse is already drawn off-center
+        // toward that side by design, leaving less horizontal slack before
+        // it would clip against the white.
+        // ===================================================================
+        const GAZE_OFFSET_X = 3.5;
+        const GAZE_OFFSET_Y = 5;
+
+        // Blink: an eyelid rect, sized to the eye-white ellipses it sits
+        // inside (same clip-path as the pupils — see mascotMarkup below),
+        // that grows down from the top edge as the eyes close. Geometry is
+        // derived from the whitesClip ellipse centers/radii rather than
+        // re-declared, so it can never drift out of sync with them.
+        const EYE_WHITE_RX = 17.28, EYE_WHITE_RY = 18.97;
+        const LEFT_EYE_CX = 71.33, RIGHT_EYE_CX = 132.04, EYE_CY = 89.88;
+        const LID_X = LEFT_EYE_CX - EYE_WHITE_RX;
+        const LID_W = RIGHT_EYE_CX + EYE_WHITE_RX - LID_X;
+        const LID_Y = EYE_CY - EYE_WHITE_RY;
+        const LID_H_FULL = EYE_WHITE_RY * 2;
+
+        // ===================================================================
+        // 6. PENCIL / BROOM PROP
+        // Drawn directly in the mascot's own coordinate space, as the FIRST
+        // (bottommost) node in the root group, so it needs no independent
+        // viewBox, scale, or rotation-pivot guesswork — it just lives where
+        // the leg gap already is. PENCIL_Y is the one knob to nudge if the
+        // leg-gap alignment ever needs a tweak once rendered (legs are a
+        // hip-knee-ankle chain, not a fixed shape, so their gap shifts
+        // slightly with the squash/stretch pose).
+        //
+        // `pencilFloat`/`pencilFloatX` (pose fields, applied in applyPose)
+        // let a phase add an extra offset on top of the fixed centering
+        // translate below, on top of whatever the mascot's own host div is
+        // doing that frame. There are two distinct reasons a phase reaches
+        // for this:
+        //   1. An independent "still alive" hover/sway during a held pose
+        //      (not currently used by any phase — see the "COIL & LAUNCH"
+        //      changelog entry for why the version of this file that used
+        //      to hold a crouch doesn't anymore, and why that hover was
+        //      removed rather than kept around unused).
+        //   2. A COUNTER-TRANSLATE that cancels out the host's own x/y
+        //      movement, so the pencil's SCREEN position stays put even
+        //      though it's sitting inside a host div that's sliding
+        //      elsewhere. This is what renderCoilAndLaunch's LAUNCH stage
+        //      uses today: every frame it sets pencilFloatX/pencilFloat to
+        //      exactly the negative of how far the host has moved since the
+        //      jump began, so "host motion + pencil's own local motion" nets
+        //      to zero and the pencil is pinned in place on screen while the
+        //      body flies off. See the comment above that function's LAUNCH
+        //      branch for the actual math.
+        // ===================================================================
+        const PENCIL_Y = 175, PENCIL_H = 16;
+        // The pencil body spans eraser (x=-35) to tip (x=195) — midpoint 80 —
+        // while the character's own horizontal center is PIVOT_X (98.3).
+        // Shifting the whole pencil group right by that difference centers
+        // the character on the pencil without touching body/leg/face rigging.
+        const PENCIL_OFFSET_X = PIVOT_X - (-35 + 195) / 2; // -> 18.3
+        function pencilMarkup() {
+          const top = PENCIL_Y - PENCIL_H / 2;
+          return `
+            <line x1="-70" y1="${top - 4}" x2="-48" y2="${top - 4}" stroke="#0f608b" stroke-width="3" stroke-linecap="round" opacity="0.25" />
+            <line x1="-66" y1="${top + PENCIL_H + 4}" x2="-46" y2="${top + PENCIL_H + 4}" stroke="#0f608b" stroke-width="3" stroke-linecap="round" opacity="0.18" />
+            <line x1="-62" y1="${PENCIL_Y}" x2="-40" y2="${PENCIL_Y}" stroke="#0f608b" stroke-width="2.5" stroke-linecap="round" opacity="0.2" />
+
+            <rect x="-35" y="${top}" width="13" height="${PENCIL_H}" rx="6" ry="6" fill="#f2a0b5" stroke="#0f608b" stroke-width="3" />
+            <rect x="-22" y="${top}" width="10" height="${PENCIL_H}" fill="#cfd8dc" stroke="#0f608b" stroke-width="2.5" />
+            <rect x="-12" y="${top}" width="180" height="${PENCIL_H}" rx="4" ry="4" fill="#FFC400" stroke="#0f608b" stroke-width="3" />
+            <rect x="-12" y="${top + 2}" width="180" height="3" rx="1.5" ry="1.5" fill="#7a5b00" opacity="0.3" />
+            <path d="M168,${top} L195,${PENCIL_Y} L168,${top + PENCIL_H} Z" fill="#e3b673" stroke="#0f608b" stroke-width="3" stroke-linejoin="round" />
+            <path d="M186,${PENCIL_Y - 4} L195,${PENCIL_Y} L186,${PENCIL_Y + 4} Z" fill="#3a3a3a" />
+          `;
+        }
+
+        // ===================================================================
+        // 7. SVG MARKUP
+        // Builds the mascot's static SVG once. Every animatable piece is
+        // tagged `data-part="..."` so mountMascot() can grab references to
+        // them without re-parsing markup on every frame.
+        //
+        // Paint order (bottom -> top) matters for depth: pencil, then the
+        // LEFT arm, then legs/body/face, then the RIGHT arm on top. The
+        // right arm is the one that actually performs the wave gesture (see
+        // the WAVE phase below), so keeping it topmost means it always
+        // reads clearly over the head instead of getting clipped behind it.
+        // The left arm only ever does a small idle sway, so sitting behind
+        // the body reads as the character's "far" arm — cheap depth cue.
+        // If you ever make the LEFT arm the one that performs a big gesture,
+        // move its <g> below the RIGHT arm's <g> in the markup below.
+        // ===================================================================
+        function mascotMarkup(prefix) {
+          return `
+          <svg viewBox="-10 -10 255 235" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Mascot">
+            <defs>
+              <clipPath id="${prefix}-whitesClip">
+                <ellipse cx="71.33" cy="89.88" rx="17.28" ry="18.97" />
+                <ellipse cx="132.04" cy="89.88" rx="17.28" ry="18.97" />
+              </clipPath>
+              <clipPath id="${prefix}-mouthClip">
+                <path d="M83.98,133.73 C83.98,131.20 121.08,131.20 121.08,133.73 C122.34,139.80 113.66,148.91 102.53,148.91 C91.40,148.91 82.72,139.80 83.98,133.73 Z" />
+              </clipPath>
+            </defs>
+            <g data-part="root">
+              <g data-part="pencil" opacity="0">
+                ${pencilMarkup()}
+              </g>
+
+              <g data-part="leftArm">
+                <rect x="3" y="114" width="42" height="16" rx="8" ry="8" fill="#80d2fa" stroke="#0f608b" stroke-width="5" />
+                <circle cx="3" cy="122" r="9" fill="#80d2fa" stroke="#0f608b" stroke-width="5" />
+              </g>
+
+              <g data-part="legs">
+                <path data-part="leftLegOuter" d="" fill="none" stroke="#0f608b" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" />
+                <path data-part="leftLegInner" d="" fill="none" stroke="#80d2fa" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" />
+                <ellipse data-part="leftFoot" cx="0" cy="0" rx="15" ry="7" fill="#80d2fa" stroke="#0f608b" stroke-width="5" />
+                <path data-part="rightLegOuter" d="" fill="none" stroke="#0f608b" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" />
+                <path data-part="rightLegInner" d="" fill="none" stroke="#80d2fa" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" />
+                <ellipse data-part="rightFoot" cx="0" cy="0" rx="15" ry="7" fill="#80d2fa" stroke="#0f608b" stroke-width="5" />
+              </g>
+
+              <path data-part="body" fill="#80d2fa" stroke="#0f608b" stroke-width="5" stroke-linejoin="round" stroke-linecap="round" d="" />
+
+              <g data-part="face">
+                <ellipse cx="71.33" cy="89.88" rx="21.92" ry="23.61" fill="none" stroke="#0f608b" stroke-width="5" />
+                <ellipse cx="132.04" cy="89.88" rx="21.92" ry="23.61" fill="none" stroke="#0f608b" stroke-width="5" />
+                <path d="M93.25,89.88 Q101.69,83.98 110.12,89.88" fill="none" stroke="#0f608b" stroke-width="5" stroke-linecap="round" />
+                <path d="M101.69,110.12 L94.94,118.55 L103.37,121.92" fill="none" stroke="#0f608b" stroke-width="5" stroke-linejoin="round" stroke-linecap="round" />
+                <ellipse cx="71.33" cy="89.88" rx="17.28" ry="18.97" fill="#ffffff" />
+                <ellipse cx="132.04" cy="89.88" rx="17.28" ry="18.97" fill="#ffffff" />
+                <g clip-path="url(#${prefix}-whitesClip)">
+                  <g data-part="pupils">
+                    <ellipse cx="75.55" cy="89.88" rx="9.27" ry="12.65" fill="#0f608b" />
+                    <circle cx="71.33" cy="81.45" r="5.06" fill="#ffffff" />
+                    <ellipse cx="127.82" cy="89.88" rx="9.27" ry="12.65" fill="#0f608b" />
+                    <circle cx="123.60" cy="81.45" r="5.06" fill="#ffffff" />
+                  </g>
+                  <rect data-part="eyelid" x="${LID_X.toFixed(2)}" y="${LID_Y.toFixed(2)}" width="${LID_W.toFixed(2)}" height="0" fill="#80d2fa" />
+                </g>
+                <path data-part="smile" d="${buildSmilePath()}" fill="none" stroke="#0f608b" stroke-width="5" stroke-linecap="round" />
+                <g data-part="jaw">
+                  <path d="M83.98,133.73 C83.98,131.20 121.08,131.20 121.08,133.73 C122.34,139.80 113.66,148.91 102.53,148.91 C91.40,148.91 82.72,139.80 83.98,133.73 Z" fill="#0f608b" />
+                  <g clip-path="url(#${prefix}-mouthClip)">
+                    <ellipse cx="115.18" cy="143.00" rx="16.86" ry="7.59" fill="#f07070" />
+                  </g>
+                </g>
+              </g>
+
+              <g data-part="rightArm">
+                <rect x="155" y="114" width="42" height="16" rx="8" ry="8" fill="#80d2fa" stroke="#0f608b" stroke-width="5" />
+                <circle cx="197" cy="122" r="9" fill="#80d2fa" stroke="#0f608b" stroke-width="5" />
+              </g>
+            </g>
+          </svg>`;
+        }
+
+        // ===================================================================
+        // 8. MOUNT + POSE APPLICATION
+        // mountMascot(): injects the markup once and caches DOM references.
+        // applyPose(): the per-frame "renderer" — pose object in, DOM
+        // attributes out. Nothing here knows about time, phases, or
+        // timelines — that's the whole point of the split (section 9).
+        // ===================================================================
+        function mountMascot(hostId, prefix) {
+          const host = document.getElementById(hostId);
+          host.innerHTML = mascotMarkup(prefix);
+          const parts = {
+            host,
+            root: host.querySelector('[data-part="root"]'),
+            pencil: host.querySelector('[data-part="pencil"]'),
+            body: host.querySelector('[data-part="body"]'),
+            leftArm: host.querySelector('[data-part="leftArm"]'),
+            rightArm: host.querySelector('[data-part="rightArm"]'),
+            legs: host.querySelector('[data-part="legs"]'),
+            face: host.querySelector('[data-part="face"]'),
+            smile: host.querySelector('[data-part="smile"]'),
+            jaw: host.querySelector('[data-part="jaw"]'),
+            pupils: host.querySelector('[data-part="pupils"]'),
+            eyelid: host.querySelector('[data-part="eyelid"]'),
+            leftLegOuter: host.querySelector('[data-part="leftLegOuter"]'),
+            leftLegInner: host.querySelector('[data-part="leftLegInner"]'),
+            leftFoot: host.querySelector('[data-part="leftFoot"]'),
+            rightLegOuter: host.querySelector('[data-part="rightLegOuter"]'),
+            rightLegInner: host.querySelector('[data-part="rightLegInner"]'),
+            rightFoot: host.querySelector('[data-part="rightFoot"]'),
+          };
+          if (BODY_IS_RIGID) parts.body.setAttribute("d", STATIC_BODY_D);
+          return parts;
+        }
+
+        // The pose schema, in one place. Every field a phase might set, with
+        // its neutral/rest value. `withDefaults()` merges a phase's partial
+        // pose on top of this, so a phase only ever writes the fields it
+        // actually cares about and can never be broken by another phase
+        // adding a new field, or forget to "turn something off" that a
+        // previous phase turned on.
+        const POSE_DEFAULTS = {
+          s: 0,
+          leftArm: -25,
+          rightArm: 25,
+          tilt: 0,
+          x: 0,
+          y: 0,
+          opacity: 1,
+          openProgress: 0,
+          pencilOpacity: 0,
+          pencilFloat: 0,
+          pencilFloatX: 0,
+          gazeX: 0,
+          gazeY: 0,
+          blink: 1,
+          limbScale: 1,
+          legFold: 0,
+          groundLockBlend: 0,
+        };
+        function withDefaults(partialPose) {
+          return Object.assign({}, POSE_DEFAULTS, partialPose);
+        }
+
+        function applyPose(parts, pose) {
+          if (!BODY_IS_RIGID) {
+            parts.body.setAttribute("d", pathFromPoints(buildBodyPoints(pose.s)));
+          }
+
+          // Arms scale via `limbScale` (default 1) — e.g. tucking them away
+          // as the mascot becomes "just a body-blob with a face". Legs have
+          // their own independent fold mechanism below (`legFold`), so the
+          // two limbs can move on different schedules, or the same one, at
+          // a phase's discretion.
+          const limbScale = pose.limbScale;
+          parts.leftArm.setAttribute(
+            "transform",
+            `translate(45,122) rotate(${pose.leftArm}) scale(${limbScale.toFixed(3)}) translate(-45,-122)`
+          );
+          parts.rightArm.setAttribute(
+            "transform",
+            `translate(155,122) rotate(${pose.rightArm}) scale(${limbScale.toFixed(3)}) translate(-155,-122)`
+          );
+
+          // -- legs: bend geometry from `s` --
+          const legOffY = legOffsetsY(pose.s);
+          const legOffX = legOffsetsX(pose.s);
+          const left = legJoints(LEFT_HIP_X, -1, legOffY, legOffX);
+          const right = legJoints(RIGHT_HIP_X, 1, legOffY, legOffX);
+          const legPath = (j) =>
+            `M${j.hipX},${j.hipY} L${j.kneeX.toFixed(2)},${j.kneeY.toFixed(2)} L${j.ankleX.toFixed(2)},${j.ankleY.toFixed(2)}`;
+          parts.leftLegOuter.setAttribute("d", legPath(left));
+          parts.leftLegInner.setAttribute("d", legPath(left));
+          parts.leftFoot.setAttribute("cx", left.ankleX.toFixed(2));
+          parts.leftFoot.setAttribute("cy", left.ankleY.toFixed(2));
+          parts.rightLegOuter.setAttribute("d", legPath(right));
+          parts.rightLegInner.setAttribute("d", legPath(right));
+          parts.rightFoot.setAttribute("cx", right.ankleX.toFixed(2));
+          parts.rightFoot.setAttribute("cy", right.ankleY.toFixed(2));
+
+          // -- legs: fold (independent of `s` / limbScale) --
+          // A post-transform on top of the bend geometry above: scales the
+          // whole legs group from the hip line, biased heavily toward Y, so
+          // it reads as the knees drawing UP toward the hips (a vertical
+          // tuck) rather than a uniform shrink or a sideways lean.
+          const legFold = pose.legFold;
+          if (legFold > 0.001) {
+            // Both axes converge to a full 0 scale by legFold=1 (used to
+            // bottom out at 0.82x/0.12x — a deliberate partial tuck). X
+            // still lags Y via the exponent below so the animation still
+            // reads as "knees draw up first" through the middle of the
+            // tuck, but nothing is left visible once legFold reaches 1
+            // (see JUMP TO CORNER's settle/fade, which now hold legFold
+            // at exactly 1 instead of 0.9).
+            const foldScaleX = lerp(1, 0, Math.pow(legFold, 1.8));
+            const foldScaleY = lerp(1, 0, legFold);
+            parts.legs.setAttribute(
+              "transform",
+              `translate(${PIVOT_X},${HIP_Y}) scale(${foldScaleX.toFixed(3)},${foldScaleY.toFixed(3)}) translate(${-PIVOT_X},${-HIP_Y})`
+            );
+          } else if (parts.legs.hasAttribute("transform")) {
+            parts.legs.removeAttribute("transform");
+          }
+
+          if (!BODY_IS_RIGID) {
+            const hp = headProfile(0.5);
+            const wb = waistBump(0.5);
+            const faceOffsetY = pose.s * MAX_V * hp;
+            const faceScaleX = 1 + pose.s * H_FACTOR * wb;
+            parts.face.setAttribute(
+              "transform",
+              `translate(${(PIVOT_X * (1 - faceScaleX)).toFixed(2)},${faceOffsetY.toFixed(2)}) scale(${faceScaleX.toFixed(3)},1)`
+            );
+          }
+
+          // -- mouth: smile stroke fades out as the jaw group scales open --
+          const op = pose.openProgress;
+          parts.smile.setAttribute("opacity", Math.max(0, 1 - op / SMILE_FADE_END).toFixed(3));
+          const jawScale = Math.max(op, 0.001);
+          parts.jaw.setAttribute(
+            "transform",
+            `translate(0,${MOUTH_CY}) scale(1,${jawScale.toFixed(3)}) translate(0,${-MOUTH_CY})`
+          );
+
+          // -- eyes: pupils nudge inside the (unmoving) eye-whites clip, in 2D --
+          parts.pupils.setAttribute(
+            "transform",
+            `translate(${(pose.gazeX * GAZE_OFFSET_X).toFixed(2)},${(pose.gazeY * GAZE_OFFSET_Y).toFixed(2)})`
+          );
+
+          // -- eyes: blink — eyelid grows down from the top of the
+          // eye-white as `blink` falls from 1 (open) to 0 (closed).
+          // Independent of gaze: this only ever touches the eyelid rect,
+          // gaze only ever touches the pupils group, so the two can move
+          // on completely different schedules without stepping on each
+          // other.
+          parts.eyelid.setAttribute("height", ((1 - pose.blink) * LID_H_FULL).toFixed(2));
+
+          // -- pencil / prop: centering translate + optional independent float --
+          parts.pencil.setAttribute("opacity", pose.pencilOpacity.toFixed(3));
+          parts.pencil.setAttribute(
+            "transform",
+            `translate(${(PENCIL_OFFSET_X + pose.pencilFloatX).toFixed(2)},${pose.pencilFloat.toFixed(2)})`
+          );
+
+          parts.root.setAttribute("transform", `rotate(${pose.tilt.toFixed(2)} 98.3 170)`);
+          parts.host.style.opacity = pose.opacity;
+        }
+
+        // ===================================================================
+        // 9. ANIMATION TIMELINE
+        // Stage geometry (where things sit / enter / exit) first, then the
+        // phase render functions, then the small driver loop that picks a
+        // phase each frame and applies its pose.
+        // ===================================================================
+        const anim = mountMascot("mascotAnim", "anim");
+        applyPose(anim, withDefaults({ s: 0.5, opacity: 0 }));
+
+        const motionSection = document.querySelector(".motion");
+        const HOST_W = 150;
+
+        // Centered on the stage, computed fresh each call (no cached width /
+        // resize listener needed — always reflects the current layout).
+        function centerX() {
+          const w = motionSection.clientWidth || 480;
+          return Math.max(0, (w - HOST_W) / 2);
+        }
+        // Ride-in stops a bit left of center; the jump-off transition then
+        // carries the character the rest of the way so it lands exactly centered.
+        function rideStopX() { return Math.max(20, centerX() - 90); }
+        function landX() { return centerX(); }
+
+        const SCENE_START_X = -190;
+
+        // Where the end-of-loop "jump to corner" lands, in host-transform
+        // space. The host div is anchored `left:0; bottom:14px`, so a
+        // negative Y here carries it up toward the top of the stage.
+        //
+        // cornerY() has to account for two things a naive
+        // `-(containerHeight - margin)` version would miss: the mascot's own
+        // rendered height, and the fact the host is anchored `bottom: 14px`
+        // rather than `bottom: 0`. Skipping those pushes the mascot roughly
+        // HOST_H + BOTTOM_ANCHOR past the top edge before `overflow: hidden`
+        // swallows it. Deriving it from the actual geometry keeps the
+        // mascot's top edge landing at CORNER_MARGIN_Y from the container's
+        // top, however tall the stage is.
+        const CORNER_MARGIN_X = 16;
+        const CORNER_MARGIN_Y = 40;
+        const BOTTOM_ANCHOR = 14; // must match `.motion .mascotHost { bottom: 14px }`
+        const VIEWBOX_W = 255, VIEWBOX_H = 235; // matches the SVG viewBox in mascotMarkup()
+        const HOST_H = HOST_W * (VIEWBOX_H / VIEWBOX_W); // rendered height at HOST_W wide
+        function cornerX() { return CORNER_MARGIN_X; }
+        function cornerY() {
+          const h = motionSection.clientHeight || 440;
+          return CORNER_MARGIN_Y - h + BOTTOM_ANCHOR + HOST_H;
+        }
+
+        // How deep the crouch holds during the pre-jump pause (anticipation).
+        // The jump-off phase's push-off then continues from this value
+        // instead of the old resting 0.5, so there's no pop at the seam.
+        const CROUCH_S = 0.62;
+
+        // Small helper for the common "arms mirror-swing around the -25/25
+        // rest angles" idiom used by several phases below (breathing,
+        // ride-in, jump-off, landing). WAVE's gesture is asymmetric, so it
+        // sets leftArm/rightArm directly instead of using this.
+        function armsFromSwing(swing) {
+          return { leftArm: -25 + swing, rightArm: 25 - swing };
+        }
+
+        // -------------------------------------------------------------------
+        // PHASE RENDER FUNCTIONS
+        // Each is a pure function: (u, localT) -> partial pose object.
+        //   u       0..1 progress through THIS phase only.
+        //   localT  ms elapsed in THIS phase only (for anything that wants
+        //           an absolute time — e.g. an independent hover cycle —
+        //           rather than 0..1 progress).
+        // None of them read or write any variable outside themselves except
+        // the small pure geometry helpers above (rideStopX, landX, cornerX,
+        // cornerY) and CROUCH_S. That's deliberate: it's what makes a phase
+        // safe to retime, rewrite, or delete without auditing the others.
+        // -------------------------------------------------------------------
+
+        // -- RIDE IN: enters on the pencil, gentle bob, leans out of the lean-in --
+        function renderRideIn(u, localT) {
+          const eu = easeOutCubic(u);
+          const bob = Math.sin(u * Math.PI * 5) * 3; // ~5 bob cycles across the ride, independent of its ms duration
+          const fadeIn = clamp01(localT / 150); // fades in over the first 150ms, however long the phase is
+          const arms = armsFromSwing(0);
+          return {
+            x: lerp(SCENE_START_X, rideStopX(), eu), y: -95 + bob,
+            s: 0.5, leftArm: arms.leftArm, rightArm: arms.rightArm,
+            tilt: lerp(-9, 0, eu),
+            opacity: fadeIn, pencilOpacity: fadeIn,
+          };
+        }
+
+        // -- COIL & LAUNCH (anticipation + push-off, ONE continuous phase):
+        // the mascot studies the landing spot below, then jumps. This used
+        // to be two phases — PAUSE, which eased into a crouch and then
+        // HELD it for ~650ms, and JUMP OFF, which launched from that held
+        // crouch. That split is what read as "the scene freezes": no matter
+        // how cleanly the held moment itself was animated, ~650ms of the
+        // body doing nothing is a stutter in the middle of what should be
+        // one gesture. It also created TWO seams (into the hold, and out of
+        // it) where a secondary prop-hover motion had to be carefully
+        // windowed to avoid popping — extra complexity in service of a
+        // moment that shouldn't have existed.
+        //
+        // The fix is structural, not another patch: there is no hold, and —
+        // this is the part that changed most recently — that now applies to
+        // POSITION too, not just the crouch. `s` (the crouch amount) is a
+        // SINGLE monotonically-evolving value for the first part of this
+        // phase (GATHER) and then rolls straight into the existing
+        // crouch->trail->launch bezier for the second part (LAUNCH). But an
+        // earlier version of GATHER still pinned `x`/`y` dead still while
+        // only `s` and gaze animated internally — and however continuous the
+        // crouch math was, a host div that isn't translating AT ALL for
+        // ~500ms still reads as "the scene paused" to an eye that's mostly
+        // tracking position, not subtle deformation. So GATHER now carries a
+        // small continuous downward SINK in `y` — the body visibly settles
+        // under its own weight as the knees bend, rather than bending in
+        // place — and that sink hands off into the LAUNCH descent at
+        // matching position AND matching (zero) velocity, so the two halves
+        // read as one unbroken fall that happens to slow to a near-stop at
+        // the bottom of the crouch before the push re-accelerates it. No
+        // frame of this phase — from the moment it starts to the moment it
+        // hands off to LAND — holds still. Concretely:
+        //   GATHER (u < GATHER_END): `s` eases from the ride's resting 0.5
+        //     down to CROUCH_S, `y` eases down from RIDE_Y by GATHER_SINK_Y,
+        //     and the gaze eases down to "looking at the landing spot" — all
+        //     on the same easeOutCubic curve, so nothing in this trio drifts
+        //     out of sync. easeOutCubic arrives at u=GATHER_END with zero
+        //     *velocity*, not just a soft-looking curve — that matters below.
+        //   LAUNCH (u >= GATHER_END): the crouch->trail->launch bezier, arm
+        //     swing, and gaze-snap-up-on-push are unchanged from the
+        //     original JUMP OFF phase. `y` continues the descent from
+        //     wherever GATHER's sink left off (RIDE_Y + GATHER_SINK_Y) down
+        //     to 0 via easeInCubic — which *also* has zero velocity at its
+        //     own start (lu=0). Two curves meeting at the same point with
+        //     the same (zero) slope is what makes the hand-off invisible:
+        //     it's one continuous fall, not "stop, then start again".
+        // Pencil: it used to be a plain child riding along with the host's
+        // x/y translate, so even mid-fade it visibly slid in lockstep with
+        // the body — read as falling WITH the jump, not left behind by it.
+        // The fix (kept from the previous pass, just generalized): every
+        // frame of this phase computes exactly how far the host has moved
+        // from where it sat at the very start of GATHER (`RIDE_X`/`RIDE_Y`)
+        // and feeds the pencil's independent pencilFloatX/pencilFloat offset
+        // the *negative* of that delta. "Host translate + pencil's own local
+        // translate" nets to zero, so the pencil's position ON SCREEN stays
+        // pinned at the ride spot no matter what the body is doing. This is
+        // now computed ONCE, after x/y are known, instead of being
+        // duplicated inside the LAUNCH branch only — since GATHER's new sink
+        // means the host moves a little during GATHER too, and the pencil
+        // needs to counter that as well, not just the LAUNCH descent.
+        function renderCoilAndLaunch(u, localT) {
+          const GATHER_END = 0.45; // fraction of this phase spent gathering/looking down before the push
+          const RIDE_X = rideStopX(); // where the host sat at the very start of this phase — the pencil's pin point
+          const RIDE_Y = -95;
+          // How far the ride height quietly sinks while gathering, in CSS
+          // px, before the push takes over the same downward motion. Small
+          // and easy to miss consciously, but it's what keeps this stage
+          // from ever being perfectly motionless — see the comment above.
+          const GATHER_SINK_Y = 10;
+
+          let x, y, s, leftArm, rightArm, tilt, gazeY, pencilOpacity;
+
+          if (u < GATHER_END) {
+            // GATHER — crouch deepens, gaze lowers, and the body sinks a
+            // touch, all on the same easing, all continuously.
+            const gu = easeOutCubic(u / GATHER_END);
+            const arms = armsFromSwing(0);
+            x = RIDE_X;
+            y = lerp(RIDE_Y, RIDE_Y + GATHER_SINK_Y, gu);
+            s = lerp(0.5, CROUCH_S, gu);
+            leftArm = arms.leftArm; rightArm = arms.rightArm;
+            tilt = 0;
+            gazeY = gu;
+            pencilOpacity = 1; // no hover — nothing held, so nothing to fidget against
+          } else {
+            // LAUNCH — same crouch->trail->launch bezier as before, `y`
+            // continuing the GATHER sink's descent on down to 0. `lu` is
+            // 0..1 across JUST this half.
+            const lu = (u - GATHER_END) / (1 - GATHER_END);
+            const swing = bezier2(0, 85, 15, lu);
+            const arms = armsFromSwing(swing);
+            x = lerp(RIDE_X, landX(), easeOutCubic(lu));
+            y = lerp(RIDE_Y + GATHER_SINK_Y, 0, easeInCubic(lu));
+            s = bezier2(CROUCH_S, -0.4, 0.7, lu);
+            leftArm = arms.leftArm; rightArm = arms.rightArm;
+            tilt = lerp(0, -6, lu);
+            gazeY = lerp(1, 0, easeOutCubic(clamp01(lu / 0.15)));
+            pencilOpacity = lu < 0.15 ? 1 : 1 - easeInCubic(clamp01((lu - 0.15) / 0.85));
+          }
+
+          // Pencil counter-translate — see the note above the function for
+          // why this is one shared calculation rather than a LAUNCH-only
+          // special case: valid whether the host is mid-sink (GATHER) or
+          // mid-descent (LAUNCH), since it's just "undo however far x/y
+          // have drifted from the phase's starting spot".
+          return {
+            x, y, s, leftArm, rightArm, tilt, gazeY, pencilOpacity,
+            pencilFloatX: RIDE_X - x,
+            pencilFloat: RIDE_Y - y,
+          };
+        }
+
+        // -- LAND: impact squash, then settle back to neutral --
+        function renderLand(u) {
+          let s, swing, tilt, groundLockBlend;
+          if (u < 0.3) {
+            const eu = easeOutCubic(u / 0.3);
+            s = lerp(0.7, 1.05, eu);
+            swing = lerp(15, -6, eu);
+            tilt = lerp(-6, -3, eu);
+            groundLockBlend = eu; // 0 at touchdown -> 1 by the bottom of the impact squash
+          } else {
+            const lu = easeInOutQuad((u - 0.3) / 0.7);
+            s = lerp(1.05, 0, lu);
+            swing = lerp(-6, 0, lu);
+            tilt = lerp(-3, 0, lu);
+            groundLockBlend = 1;
+          }
+          const arms = armsFromSwing(swing);
+          return { x: landX(), y: 0, s, leftArm: arms.leftArm, rightArm: arms.rightArm, tilt, groundLockBlend };
+        }
+
+        // -- IDLE: gentle breathing in place. Reused for both the pre-wave
+        // and post-wave idle beats — same motion, just bookending WAVE. --
+        function renderIdleBreathe(u) {
+          const breathe = Math.sin(u * Math.PI * 2);
+          const arms = armsFromSwing(breathe * 3);
+          return {
+            x: landX(), y: 0, s: breathe * 0.035,
+            leftArm: arms.leftArm, rightArm: arms.rightArm,
+            groundLockBlend: 1,
+          };
+        }
+
+        // -- WAVE: right arm performs the gesture, left arm just sways.
+        // (Right arm is topmost in the markup — see section 7 — so the wave
+        // always reads clearly over the head.) --
+        function renderWave(u) {
+          const breathe = Math.sin(u * Math.PI * 4);
+          let rightArm, openProgress;
+          if (u < 0.15) { rightArm = lerp(25, 38, easeOutCubic(u / 0.15)); openProgress = lerp(0, 1, easeOutCubic(u / 0.15)); }
+          else if (u < 0.45) { rightArm = lerp(38, -46, easeInOutQuad((u - 0.15) / 0.3)); openProgress = 1; }
+          else if (u < 0.6) { rightArm = lerp(-46, -30, easeInOutQuad((u - 0.45) / 0.15)); openProgress = lerp(1, 0.4, easeInOutQuad((u - 0.45) / 0.15)); }
+          else if (u < 0.8) { rightArm = lerp(-30, -46, easeInOutQuad((u - 0.6) / 0.2)); openProgress = lerp(0.4, 1, easeInOutQuad((u - 0.6) / 0.2)); }
+          else { rightArm = lerp(-46, 25, easeInOutQuad((u - 0.8) / 0.2)); openProgress = lerp(1, 0, easeInOutQuad((u - 0.8) / 0.2)); }
+          const leftArm = -25 + breathe * 2;
+          return {
+            x: landX(), y: 0, s: breathe * 0.03,
+            leftArm, rightArm, tilt: (rightArm - 25) * -0.05,
+            openProgress, groundLockBlend: 1,
+          };
+        }
+
+        // ===================================================================
+        // JUMP TO CORNER — ONE natural jump, kept as one function because
+        // its stages hand off position/pose values to one another and those
+        // boundary values have to match exactly to avoid a visual pop.
+        // Stages, in order:
+        //   A. COIL — grounded anticipation. Plain knee bend (`s`) only —
+        //              legFold stays 0. Tucking the legs here (as an earlier
+        //              version did) is what read as "legs retracting into
+        //              the sprite" before the jump had even started; a
+        //              crouch should bend the knees, not shrink the legs.
+        //              No lean. Eyes glance straight UP — not up-and-toward
+        //              the corner — because the jump's own first move is a
+        //              vertical launch (see stage B below); the sideways
+        //              redirect only happens once airborne, so a diagonal
+        //              glance here would telegraph a direction the body
+        //              hasn't committed to yet. gazeY is pushed close to
+        //              the edge of what the eye-white clip shape allows
+        //              (see GAZE_OFFSET_Y) so the look-up is unmistakable
+        //              rather than a subtle detail.
+        //   B. JUMP  — a single continuous ARC, no hand-off and no pivot.
+        //              An earlier version split this stage at a hard PIVOT
+        //              (0.5): x did literally nothing for the first half,
+        //              then eased in for the second. That successfully
+        //              killed the OLDER "flying" bug (x and y moving on the
+        //              same curve the whole time, tracing a straight
+        //              diagonal line) — but replaced it with a different
+        //              mechanical read: "hop straight up, THEN glide over",
+        //              two sequential moves rather than one curved leap.
+        //              The fix keeps the "not a straight line" property but
+        //              drops the pivot: x and y BOTH move from frame one,
+        //              just on different-shaped curves (`easeOutQuart` for
+        //              y, `easeOutCubic` for x — see the code comment below
+        //              for the actual numbers). Different curves racing at
+        //              different rates is what a real arc is — dominantly
+        //              vertical right off the push, curving toward
+        //              horizontal as it nears the top — without either axis
+        //              ever standing still while the other does the work.
+        //              Legs/arms stay full scale into the flight and only
+        //              tuck away in the back portion (`TUCK_START`, kept
+        //              deliberately separate from the position curves —
+        //              tucking from frame one would read as "legs
+        //              retracting before the jump", same issue as stage A).
+        //   C. SETTLE/FADE — a held, level moment at the corner, then fades
+        //              for the loop seam.
+        // ===================================================================
+        function renderJumpToCorner(u) {
+          const COIL_END = 0.22, JUMP_END = 0.78, SETTLE_END = 0.92;
+          const CROUCH = 0.55;
+
+          if (u < COIL_END) {
+            // A. COIL — grounded, level, legs still full length (just bent).
+            const cu = easeInOutQuad(u / COIL_END);
+            return {
+              x: landX(), y: 0,
+              s: lerp(0, CROUCH, cu),
+              legFold: 0,
+              tilt: 0, limbScale: 1,
+              // Up-and-LEFT — glancing toward the corner it's about to
+              // jump to. -1.1/-0.85 sit close to the practical limit
+              // before the pupil would start clipping against the
+              // eye-white shape.
+              gazeX: lerp(0, -0.85, cu), gazeY: lerp(0, -1.1, cu),
+              groundLockBlend: 1,
+            };
+          }
+
+          if (u < JUMP_END) {
+            // B. JUMP — one continuous arc, both axes moving the whole
+            // time on different curves (see the note above the function).
+            // `easeOutQuart` (y) front-loads noticeably more progress than
+            // `easeOutCubic` (x): at ju=0.2, y is already ~59% of the way
+            // up while x is only ~49% of the way across. So right off the
+            // push the motion reads as dominantly vertical, and it curves
+            // toward horizontal as it approaches the corner — a real
+            // diagonal leap, not two moves stitched together and not a
+            // flat glide (a glide would put x and y on the SAME curve).
+            const ju = clamp01((u - COIL_END) / (JUMP_END - COIL_END));
+            const xEase = easeOutCubic(ju);
+            const yEase = easeOutQuart(ju);
+
+            const y = lerp(0, cornerY(), yEase);
+            const x = lerp(landX(), cornerX(), xEase);
+
+            // Ground lock and gaze release quickly at the start of the
+            // jump — right as the legs actually push — rather than
+            // lingering into the flight.
+            const liftoff = easeOutCubic(clamp01(ju / 0.3));
+
+            // Limb tuck-away still waits for the back portion of the
+            // flight — its own timing, independent of xEase/yEase above.
+            // The two used to share one PIVOT, which tied an unrelated
+            // limb-scale decision to the position curves; decoupling them
+            // means retiming one never accidentally retimes the other.
+            // legFold/limbScale now finish the shrink fully at 1/0 (used to
+            // bottom out at 0.9/0.15) so the arms and legs are completely
+            // scaled away by the time the mascot settles at the corner —
+            // see applyPose()'s legFold handling for the matching change.
+            const TUCK_START = 0.5;
+            let legFold, limbScale;
+            if (ju < TUCK_START) {
+              legFold = 0;
+              limbScale = 1;
+            } else {
+              const shrink = easeOutCubic((ju - TUCK_START) / (1 - TUCK_START));
+              legFold = lerp(0, 1, shrink);
+              limbScale = lerp(1, 0, shrink);
+            }
+            return {
+              x, y,
+              s: bezier2(CROUCH, -0.35, 0, ju), // push -> trail -> relax to neutral by arrival
+              // Lean tracks xEase directly (the same curve driving the
+              // horizontal carry): rises as that sideways motion builds,
+              // eases back to level as it tapers off near the corner —
+              // continuous across the whole stage instead of sitting at 0
+              // until a pivot.
+              tilt: Math.sin(xEase * Math.PI) * -12,
+              legFold, limbScale,
+              // Releases back to center on the same liftoff schedule as
+              // gazeY, so the up-left glance from COIL clears in one motion.
+              gazeX: lerp(-0.85, 0, liftoff),
+              gazeY: lerp(-1.1, 0, liftoff),
+              groundLockBlend: lerp(1, 0, liftoff),
+            };
+          }
+
+          if (u < SETTLE_END) {
+            // C1. SETTLE — held, level, at the corner. Arms/legs fully
+            // scaled away (legFold: 1, limbScale: 0) rather than the old
+            // 0.9/0.15 — nothing lingers at a small-but-visible size.
+            const su = (u - JUMP_END) / (SETTLE_END - JUMP_END);
+            return {
+              x: cornerX(), y: cornerY(),
+              s: Math.sin(su * Math.PI * 2) * 0.02,
+              tilt: 0, legFold: 1, limbScale: 0,
+            };
+          }
+
+          // C2. FADE — for the loop seam
+          const fu = clamp01((u - SETTLE_END) / (1 - SETTLE_END));
+          return {
+            x: cornerX(), y: cornerY(),
+            s: 0, tilt: 0, legFold: 1, limbScale: 0,
+            opacity: 1 - fu,
+          };
+        }
+
+        // -------------------------------------------------------------------
+        // HOW TO MODIFY THIS TIMELINE
+        //   - Retime a phase: change its `duration` below. Nothing else
+        //     needs to change — every render fn takes 0..1 progress (`u`),
+        //     so it automatically stretches or compresses to fit.
+        //   - Change what a phase looks like: edit its render fn only.
+        //     Render fns are pure (same u/localT in -> same pose out) and
+        //     only return the fields they actually care about (everything
+        //     else falls back to POSE_DEFAULTS), so editing one phase can't
+        //     accidentally change another.
+        //   - Add / remove / reorder phases: edit the PHASES array. LOOP is
+        //     derived from the durations automatically — nothing to update
+        //     by hand.
+        //   - The one place phases are NOT fully independent: the internal
+        //     stages inside a single render fn (e.g. JUMP TO CORNER's
+        //     coil/kick/flight) that hand off position/rotation to one
+        //     another without a visible pop. Those boundary values have to
+        //     be kept matching by hand — see the comment above
+        //     renderJumpToCorner for why that's kept as one function rather
+        //     than split further.
+        //   - If a phase holds a pose for a while and adds "ongoing" motion
+        //     on top of it (a hover, a sway, anything driven by `localT`
+        //     rather than `u`) to keep it from looking frozen, window that
+        //     motion with an envelope that's 0 (and zero-*slope*, e.g. a
+        //     squared sine rather than a plain one) at u=0 and u=1. Otherwise
+        //     it will start/end at an arbitrary point in its cycle and pop
+        //     against whatever phase runs before/after it. But consider the
+        //     more direct fix FIRST — as renderCoilAndLaunch's changelog
+        //     entry above shows, removing the hold itself (so the pose is
+        //     always genuinely, if subtly, still evolving) is usually a
+        //     better fix than dressing up a static hold with a fidget.
+        //   - If a prop/child sits inside the mascot's own host div but a
+        //     phase wants it to visually detach and stay put while the host
+        //     itself keeps moving (the pencil during COIL & LAUNCH's LAUNCH
+        //     stage is the current example), don't fight it with a separate
+        //     DOM node outside the host — feed pencilFloatX/pencilFloat (or
+        //     add an equivalent field for a different prop) the negative of
+        //     however far the host has moved since the detach point began.
+        //     That's a pure per-frame calculation, no extra state to manage.
+        // -------------------------------------------------------------------
+        const PHASES = [
+          { name: "rideIn", duration: 1100, render: renderRideIn },
+          { name: "coilAndLaunch", duration: 1150, render: renderCoilAndLaunch },
+          { name: "land", duration: 400, render: renderLand },
+          { name: "idlePre", duration: 300, render: renderIdleBreathe },
+          { name: "wave", duration: 900, render: renderWave },
+          { name: "idlePost", duration: 400, render: renderIdleBreathe },
+          { name: "jumpToCorner", duration: 2200, render: renderJumpToCorner },
+        ];
+        const LOOP = PHASES.reduce((sum, p) => sum + p.duration, 0);
+
+        // -------------------------------------------------------------------
+        // BLINKING — deliberately NOT a phase. A blink can happen no matter
+        // what the mascot is doing (riding, jumping, waving...), so tying it
+        // to the phase list would mean either duplicating blink logic into
+        // every render fn or teaching phases about each other — exactly what
+        // this section's structure exists to avoid. Instead it's a second,
+        // fully independent piece of per-frame state computed straight from
+        // the rAF timestamp, and `frame()` below just merges its result onto
+        // whatever pose the active phase already produced. Loosely inspired
+        // by the RN/Skia Eyes component referenced in the porting notes at
+        // the top of this file: that component drives an eyelid's height
+        // from a single `blinkProgress` scalar, 1 = open / 0 = closed.
+        // `blink` here is that same scalar; applyPose() maps it onto the
+        // eyelid rect's height the same way.
+        // -------------------------------------------------------------------
+        let nextBlinkAt = null; // rAF timestamp of the next scheduled blink
+        let blinkStart = null; // rAF timestamp the current blink started, or null if not blinking
+        const BLINK_MIN_GAP = 1500, BLINK_MAX_GAP = 5000; // ms of eyes-open time between blinks
+        const BLINK_DURATION = 140; // ms, full close+open cycle
+
+        function scheduleNextBlink(ts) {
+          nextBlinkAt = ts + lerp(BLINK_MIN_GAP, BLINK_MAX_GAP, Math.random());
+        }
+        // Pure-ish function of "now" plus the small bit of state above —
+        // same shape as a phase's render fn, just driven by an independent
+        // random timer instead of a fixed duration.
+        function computeBlink(ts) {
+          if (nextBlinkAt === null) scheduleNextBlink(ts);
+          if (blinkStart === null && ts >= nextBlinkAt) blinkStart = ts;
+          if (blinkStart === null) return 1; // eyes open, nothing in progress
+
+          const bu = clamp01((ts - blinkStart) / BLINK_DURATION);
+          if (bu >= 1) {
+            blinkStart = null;
+            scheduleNextBlink(ts);
+            return 1;
+          }
+          // One symmetric down-and-up sweep — closes fast, reopens fast —
+          // rather than a linear close/open, so it reads as a real blink
+          // instead of a mechanical fade.
+          return bu < 0.5 ? 1 - easeInSine(bu / 0.5) : easeOutSine((bu - 0.5) / 0.5);
+        }
+
+        let startTime = null;
+
+        function frame(ts) {
+          if (startTime === null) startTime = ts;
+          let remaining = (ts - startTime) % LOOP;
+
+          // Walk the phase list to find which one "remaining" falls into,
+          // consuming durations as we go so `remaining` becomes `localT`
+          // (ms elapsed in just that phase) once we've found it.
+          let phase = PHASES[PHASES.length - 1];
+          let localT = phase.duration;
+          for (const p of PHASES) {
+            if (remaining < p.duration) { phase = p; localT = remaining; break; }
+            remaining -= p.duration;
+          }
+          const u = clamp01(localT / phase.duration);
+
+          const pose = withDefaults(phase.render(u, localT));
+          pose.blink = computeBlink(ts); // merged in after the phase runs — see note above
+          applyPose(anim, pose);
+          const finalY = pose.y + groundLock(pose.s) * pose.groundLockBlend;
+          anim.host.style.transform = `translate(${pose.x}px, ${finalY}px)`;
+
+          requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+      })();
+    </script>
+  </body>
+</html>
