@@ -1,0 +1,26 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": [
+    "nitrojed"
+  ],
+  "ios": {
+    "iosModuleName": "NitroJed"
+  },
+  "android": {
+    "androidNamespace": [
+      "nitrojed"
+    ],
+    "androidCxxLibName": "NitroJed"
+  },
+  "autolinking": {
+    "NitroJed": {
+      "all": {
+        "language": "c++",
+        "implementationClassName": "HybridNitroJed"
+      }
+    }
+  },
+  "ignorePaths": [
+    "**/node_modules"
+  ]
+}

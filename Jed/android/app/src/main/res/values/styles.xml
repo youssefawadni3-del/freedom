@@ -1,0 +1,26 @@
+<resources>
+    <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <!-- Customize your theme here. -->
+        <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
+        <!-- Without this, the moment bootsplash.hide() tears down the splash
+             overlay and the Activity falls back to AppTheme (BEFORE React's
+             own <StatusBar barStyle="dark-content"> effect has a chance to
+             re-assert, which only happens after JS mounts, a beat later),
+             Android has no stated preference here and defaults to light/
+             white icons — invisible on this app's white background. That's
+             the dark -> light -> dark flicker around bootsplash hide:
+             BootTheme's darkContentBarsStyle covers the splash itself, but
+             AppTheme (the theme the window ACTUALLY reverts to at hide) had
+             no matching guarantee. Setting it here too closes that gap so
+             the native theme alone is dark the whole way through, with
+             nothing for the JS-side StatusBar update to visibly "fix". -->
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="BootTheme" parent="Theme.BootSplash">
+        <item name="darkContentBarsStyle">true</item>
+        <item name="bootSplashBackground">@color/bootsplash_background</item>
+        <item name="bootSplashLogo">@drawable/bootsplash_logo</item>
+        <item name="postBootSplashTheme">@style/AppTheme</item>
+    </style>
+</resources>
